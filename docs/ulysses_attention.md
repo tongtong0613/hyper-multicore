@@ -55,3 +55,15 @@ export ASCEND_RT_VISIBLE_DEVICES=0,1
 torchrun --standalone --nproc-per-node=2 -m examples.ulysses_attention_minimal --transport hccl
 torchrun --standalone --nproc-per-node=2 -m examples.ulysses_attention_minimal --transport shmem
 ```
+
+## 双卡性能基线
+
+用同样的 BF16 输入和 SDPA 后端，分别测 HCCL 和 SHMEM 的普通多头 Ulysses。下面的默认形状是全局序列 4096、16 个头、头维 128、batch 为 1，可用 `--sequence-length`、`--heads`、`--head-dim` 和 `--batch-size` 改成目标模型的形状。
+
+```bash
+export ASCEND_RT_VISIBLE_DEVICES=0,1
+torchrun --standalone --nproc-per-node=2 -m examples.benchmark_ulysses --transport hccl
+torchrun --standalone --nproc-per-node=2 -m examples.benchmark_ulysses --transport shmem
+```
+
+每组预热 5 轮、测量 20 轮。每轮从调用 attention 到反向完成计时，包含张量重排、交换、注意力计算和训练梯度。工作区分配、轮间对齐和统计位于计时区外。先取同一轮最慢 rank 的时间，再计算 P50 和 P90。两组均按顺序执行通信和注意力，可作为后续分头流水的性能对照。
