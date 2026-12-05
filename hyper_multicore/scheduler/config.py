@@ -125,6 +125,10 @@ class TaskType(IntEnum):
     TASK_MX_SWIGLU_GRAD_QUANT        = 146
     TASK_SITU_GLU                    = 147
     TASK_SITU_GLU_GRAD               = 148
+    TASK_ULYSSES_GATHER              = 149
+    TASK_ULYSSES_ATTENTION           = 150
+    TASK_ULYSSES_ATTENTION_GRAD      = 151
+    TASK_ULYSSES_SCATTER             = 152
 
 
 SITU_TASKS = (TaskType.TASK_SITU_GLU, TaskType.TASK_SITU_GLU_GRAD)

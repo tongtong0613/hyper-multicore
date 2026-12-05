@@ -154,8 +154,12 @@ class AllGatherKernel {
   uint32_t block_count_ = 1;
 };
 
-__global__ __aicore__ void all_gather_kernel(GM_ADDR output, GM_ADDR input, uint64_t local_bytes, int32_t root_rank,
-                                             int32_t root_size) {
+#ifdef HP_SHMEM_ASCEND950
+__global__ __vector__
+#else
+__global__ __aicore__
+#endif
+void all_gather_kernel(GM_ADDR output, GM_ADDR input, uint64_t local_bytes, int32_t root_rank, int32_t root_size) {
   AllGatherKernel kernel;
   kernel.Init(output, input, local_bytes, root_rank, root_size);
   kernel.Process();
@@ -163,7 +167,7 @@ __global__ __aicore__ void all_gather_kernel(GM_ADDR output, GM_ADDR input, uint
 
 void launch_all_gather(uint32_t block_dim, void *stream, uint8_t *output, uint8_t *input, uint64_t local_bytes,
                        int32_t root_rank, int32_t root_size) {
-  all_gather_kernel<<<block_dim, nullptr, stream>>>(output, input, local_bytes, root_rank, root_size);
+  all_gather_kernel<<<block_dim, 0, stream>>>(output, input, local_bytes, root_rank, root_size);
 }
 
 }  // namespace ShmemKernel

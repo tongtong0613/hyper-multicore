@@ -35,4 +35,19 @@ aclError aclshmem_all_gather(aclrtStream stream, void *output, void *input, uint
 aclError launch_ulysses(aclrtStream stream, void *slots, void *qkv, void *work, void *aux, void *delta,
                         int heads_per_rank, int owned, int length, int width, int rank, float scale, bool backward);
 
+// One fixed-size grid per rank. Two independent epoch words per worker, each
+// on its own 128-byte line, precede the packed BF16 peer payload.
+constexpr int kExchangeWorkers = 16;
+constexpr int kSignalLineBytes = 128;
+constexpr int kExchangeHeaderBytes = 2 * kExchangeWorkers * kSignalLineBytes;
+
+struct UlyssesExchangeArgs {
+  uint64_t input[3], output[3];
+  int32_t input_sequence_major[3];
+  int32_t ports, batch, half_heads, local_length, width, rank, epoch;
+  int32_t gather_sequence, output_sequence_major;
+};
+
+aclError launch_ulysses_exchange(aclrtStream stream, void *bank, UlyssesExchangeArgs args, bool pingpong);
+
 }  // namespace ShmemKernel

@@ -77,20 +77,38 @@ torchrun --standalone --nproc-per-node=2 -m examples.benchmark_ulysses --transpo
 | `serial` | 整组头交换和 SDPA | 普通 HCCL 或 SHMEM 基线 |
 | `split` | 每个目的 rank 的头再分成相同数量的块，各块在同一条流上交换并调用 SDPA | 对照同一传输的 `serial`，测分块的净成本 |
 | `overlap` | 与 `split` 相同的分块、交换和 SDPA。在独立 NPU 通信流上交换下一块，在调用流上执行已就绪块的前向或梯度 | 对照相同 `--waves` 的 `split`，测双流调度的净收益。实际重叠区间看 NPU 时间线 |
-| `megakernel` | 每个方向在每个 rank 上启动一次融合内核，设备端完成头交换、注意力或梯度、结果回传 | 与 HCCL 整头基线比较完整算子耗时，包含外层发布、同步、复制 |
+| `megakernel` | 每个 rank 在前向用两个通信 MegaKernel 分别交换 Q/K/V 和输出；反向用两个分别交换 dO 和 dQ/dK/dV。两者之间使用与基线相同的 SDPA | 在相同计算形状下测量端到端收益 |
+| `megakernel_pingpong` | 四次交换按轮次交替使用两块对称缓冲区，只等待对端数据发布 | 对照单缓冲 `megakernel` 测量入口握手成本，按同一 HCCL 门槛验收 |
+| `aiv_reference` | 旧版单次 launch 用向量核完成通信及注意力数学 | 复现旧结果，只建议用小序列研究数值 |
 
 `split` 和 `overlap` 默认两块，H 须能被 `组大小 × waves` 整除。两种调度均先提交各波的输入交换与计算，再依次回传结果。反向按固定的块顺序交换 dO 并计算局部梯度，再回传 dQ/dK/dV。输入就绪、计算完成和缓冲区复用分别按流依赖及 SHMEM 同步规则处理。以 H=16、两卡、两块为例，第一块包含头 0–3、8–11，第二块包含头 4–7、12–15。每个头均覆盖全长序列。[分块调度和自动微分](../hyper_multicore/modules/ulysses_attention/waves.py)
 
-`megakernel` 是双卡 ascend950 的实验实现，要求两卡 MTE 可达、BF16、Q/K/V 相同形状，D 取 16、32、64 或 128。每个 AIV block 负责完整的头，通过 HyperMulticore SHMEM 拉取两卡的对应序列片段。前向用 SIMT 和 FP32 在线 softmax 保存归一化输出与 log-sum-exp。反向按查询行算 dQ、按键行算 dK/dV，均用 FP32 累加。最后写回各序列 rank 的结果。外层 Torch 把输入写入对称槽，入口和出口各有一次 host barrier；计时包括这些工作。该版本采用固定的按头分工和向量核数学，`--waves` 只作用于双流和分块对照。其耗时也会反映它与 SDPA 计算内核的差异。[设备端入口](../hyper_multicore/ops/hyper_ulysses_attention/op_kernel/ulysses_attention.cpp) · [前反向数学](../hyper_multicore/ops/hyper_ulysses_attention/op_kernel/attention_vf.h)
+`megakernel` 用于双卡 ascend950，要求两卡 MTE 可达，输入为相同形状的基础格式 BF16，D 取 16、32、64 或 128。两卡在各自打开工作区的流上按相同顺序提交调用。内核将每个端口的头分为序列块，使用运行时的 `RunWorkerQueue` 在 16 个 AIV block 上分配独立的搬运任务。每个 block 先等对端进入本轮，再发布这轮要发给对端的半份数据。本卡半份直接写入输出。对端发布完成后，block 把对端半份直接读入最终位置。就绪标记分轮次，工作区仅保存通信数据，SDPA 保存的激活拥有独立存储。通信和整组 SDPA 按流顺序执行。[交换内核](../hyper_multicore/ops/hyper_ulysses_attention/op_kernel/layout_exchange.h) · [前向与梯度交换](../hyper_multicore/modules/ulysses_attention/exchange.py)
 
-同步本次源码后，在已激活 CANN 和 PyTorch 的 Linux 环境执行。分块和双流使用原有 SHMEM 制品；设备融合需要重编本次修改的内核和 Torch 绑定。脚本会用小形状、头维 128 校验每组输出与三项梯度，再用与双卡基线相同的默认形状计时。
+同步本次源码后，在已激活 CANN 和 PyTorch 的 Linux 环境重编原生内核与 Torch 绑定。下面的命令只运行双卡 4096 验收。
 
-原生入口采用 Ascend C 的 SIMD/SIMT 混合编程方式，Host 启动 vector kernel，核内通过 `asc_vf_call` 执行注意力。编译配置与入口形式可对照 [CANN 官方混合编程示例](https://gitcode.com/cann/asc-devkit/blob/9519c4eb16b8d22bfe71d90ff2210381a359e795/examples/05_simd_simt_hybrid/README_en.md)。
+双卡 4096 验收在两个 rank 上共用相同的 Q/K/V 和上游梯度。先按 BF16 的绝对误差 0.002、相对误差 0.016 对比输出及三项梯度，再交替进行三轮 HCCL 和通信 MegaKernel 的完整训练计时。每组预热 5 次并计时 20 次，每次取两卡耗时最大值。三轮 P50 和 P90 均须快过当轮 HCCL，且每轮 P90 小于 1.509 ms。最后更换输入顺序与梯度复核工作区复用。耗时差包含布局搬运、启动和同步，单独归因需要设备时间线。[验收脚本](../examples/accept_ulysses.py)
 
 ```bash
 bash hyper_multicore/build.sh --soc-list ascend950 --jobs 16 &&
 source ./build/native/payload/hyper_multicore/lib/set_env.bash &&
-ASCEND_RT_VISIBLE_DEVICES=0,1 bash examples/compare_ulysses.sh
+ASCEND_RT_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc-per-node=2 -m examples.accept_ulysses
 ```
 
 单独运行某组时，例如 `torchrun --standalone --nproc-per-node=2 -m examples.benchmark_ulysses --transport shmem --schedule overlap --waves 2`。比较脚本可接受相同的 benchmark 形状和迭代参数，例如 `bash examples/compare_ulysses.sh --sequence-length 512 --warmup 2 --iterations 5`。
+
+验收脚本还会预先交换本卡头分片实际对应的 Q/K/V 和 dO，保留基线传给 SDPA 的布局，仅计时一次完整 SDPA 前反向，报告其 P50。两条端到端路径各自减去这一对照，可估计通信、布局及调度在关键路径上的合计成本。单独估计的中位数相减会受到测量抖动影响。
+
+用 `--schedule megakernel_pingpong` 验收双缓冲版本。工作区按固定容量划分两块，按交换轮次交替使用。上一轮完成前，本卡已经观察到对端发布上一轮数据。同一条流按序执行，因此对端此时已经读完上上轮占用的缓冲区，本卡可以直接复用它。在双卡 4096 的示例中，每卡增加约 12 MiB 的对称内存。验收最后还会让两个不同形状的前向共用工作区，倒序反传，检查输出和三项梯度。加 `--profile-dir ./ulysses-trace` 可在计时结束后采集两卡的 HCCL 与所选 MegaKernel 路径，时间线以 `ulysses/<路径>/forward` 和 `backward` 标记 CPU 提交区间。
+
+### 设备侧通算掩盖的接入边界
+
+`megakernel_pingpong` 可作为保留原生 FlashAttention 的串行通信对照。当前每个交换 kernel 的 worker 队列只包含该次交换的搬运 tile。Python 在整组 Q/K/V 的交换之后提交 SDPA，反向也要等整组 dO 到齐。两块邮箱解决跨轮存储复用，这个调用链仍然要求四次交换分别排在注意力计算之前或之后。[交换的调用顺序](../hyper_multicore/modules/ulysses_attention/exchange.py) · [搬运队列](../hyper_multicore/ops/hyper_ulysses_attention/op_kernel/layout_exchange.h)
+
+设备侧通算掩盖需要给 Ulysses 增加按头组编排的训练后端。以双卡 16 头为例，每卡拥有 8 个头，可先按 4+4 拆分。每组均保留 4096 个 token 的完整因果注意力。两卡发布到同一组的有效数据全部可读后，就可以执行该组计算。前向每组依次收 Q/K/V、算 FlashAttention、回传 O；反向每组依次收 dO、读取该次前向保存的状态、算 FlashAttentionGrad、回传 dQ/dK/dV。不同组之间允许通信 worker 为下一组搬运，同时计算 worker 处理已经就绪的组。邮箱复用还需等待对端读完对应的数据。[框架执行模型](architecture.md) · [设备队列和依赖事件](../hyper_multicore/ops/runtime/worker_kernel.h)
+
+主机端可以生成两组头的前反向 RuntimeConfig，包括每个 worker 的任务队列、各组完成事件和发布计数。计算 worker 按一个 Cube 配两个 Vector 参与同一头组，独立的 Vector worker 负责跨卡搬运。并发配置允许第二组的输入交换在第一组计算期间执行。串行对照为第二组加入第一组回传完成的依赖，保持两组的任务量与核分配一致。当前训练入口仍运行原有后端，上述计划可以在 CPU 上序列化和检查。[头组计划](../hyper_multicore/modules/ulysses_attention/plan.py) · [队列与事件测试](../tests/ut/modules/ulysses_attention/test_head_wave_plan.py)
+
+设备交换原语接受组内头范围和通信 worker 编号，按整张量的步长读写，只把本组发给对端的数据连续装入邮箱。现有串行入口传入全部头。接入设备计划还需绑定不同在途任务的独立邮箱、前反向 FlashAttention 的 MIX worker 适配器及组内同步，并由同一次设备调用执行相应队列。[按头组搬运](../hyper_multicore/ops/hyper_ulysses_attention/op_kernel/layout_exchange.h)
+
+机制验证应在两个 rank 上分别对前向和反向取实际跨卡数据搬运与注意力计算区间的交集，同类区间先取并集。等待信号、CPU 提交、单个融合 kernel 的总时长都无法单独证明有效数据传输与计算并发。端到端验收沿用前述精度与三轮耗时门槛。[设备周期打点](../hyper_multicore/ops/runtime/cycle_trace_recorder.h)

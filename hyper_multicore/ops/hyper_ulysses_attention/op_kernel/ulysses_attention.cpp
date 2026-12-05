@@ -5,6 +5,7 @@
 #include "data_plane/mte_rma.h"
 #include "attention_vf.h"
 #include "ops/include/shmem_kernel.h"
+#include "layout_exchange.h"
 
 inline __gm__ struct OpSystemRunCfg g_opSystemRunCfg {0};
 
@@ -109,6 +110,19 @@ __global__ __vector__ void ulysses_attention_kernel(
 }  // namespace UlyssesKernel
 
 namespace ShmemKernel {
+aclError launch_ulysses_exchange(aclrtStream stream, void *bank, UlyssesExchangeArgs args, bool pingpong) {
+  static_cast<void>(aclrtGetLastError(ACL_RT_THREAD_LEVEL));
+  const int layouts = args.input_sequence_major[0] | (args.input_sequence_major[1] << 1) |
+                      (args.input_sequence_major[2] << 2) | (args.output_sequence_major << 3);
+  UlyssesExchange::exchange_kernel<<<kExchangeWorkers, 0, stream>>>(
+      static_cast<uint8_t *>(bank), reinterpret_cast<uint8_t *>(args.input[0]),
+      reinterpret_cast<uint8_t *>(args.input[1]), reinterpret_cast<uint8_t *>(args.input[2]),
+      reinterpret_cast<uint8_t *>(args.output[0]), reinterpret_cast<uint8_t *>(args.output[1]),
+      reinterpret_cast<uint8_t *>(args.output[2]), layouts, args.ports, args.batch, args.half_heads,
+      args.local_length, args.width, args.rank, args.epoch, args.gather_sequence, pingpong);
+  return aclrtGetLastError(ACL_RT_THREAD_LEVEL);
+}
+
 aclError launch_ulysses(aclrtStream stream, void *slots, void *qkv, void *work, void *aux, void *delta,
                         int heads_per_rank, int owned, int length, int width, int rank, float scale, bool backward) {
   static_cast<void>(aclrtGetLastError(ACL_RT_THREAD_LEVEL));

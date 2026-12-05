@@ -70,11 +70,6 @@ set(CMAKE_CPP_COMPILE_OPTIONS
 )
 
 set(HP_SHMEM_SOC_TYPE "Ascend910B" CACHE STRING "SHMEM device generation")
-if(HP_SHMEM_SOC_TYPE STREQUAL "Ascend950")
-    set(SHMEM_VECTOR_ARCH dav-c310-vec)
-else()
-    set(SHMEM_VECTOR_ARCH dav-c220-vec)
-endif()
 
 include_directories(
     ${ASCEND_HOME_PATH}/compiler/tikcpp
@@ -96,28 +91,27 @@ link_libraries(runtime stdc++ ascendcl m tiling_api platform c_sec dl nnopbase)
 
 file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/obj)
 
-# Device kernel objects, compiled by the cce frontend. data_plane headers are
-# resolved from the ccsrc include root.
-add_library(all_gather_kernel OBJECT all_gather/kernel/all_gather_kernel.cpp)
-set_target_properties(all_gather_kernel PROPERTIES
+# All device objects in a shared library must use the same BiSheng launch ABI.
+add_library(shmem_kernels OBJECT all_gather/kernel/all_gather_kernel.cpp)
+set_target_properties(shmem_kernels PROPERTIES
     OBJECT_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/obj"
     ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/obj"
 )
-target_compile_options(all_gather_kernel PRIVATE ${CMAKE_CCE_COMPILE_OPTIONS} --cce-aicore-arch=${SHMEM_VECTOR_ARCH})
-target_include_directories(all_gather_kernel PRIVATE
+target_include_directories(shmem_kernels PRIVATE
     ${SHMEM_HOME_PATH}/shmem/include
     ${SHMEM_SOURCE_DIR}/src
     ${SHMEM_SOURCE_DIR}/src/device
     ${CMAKE_CURRENT_SOURCE_DIR}/..
 )
 
-# The BF16 Ulysses training prototype uses 950 SIMT VFs and the same private
-# SHMEM data plane. Keep the 910 build independent of SIMT headers and flags.
 if(HP_SHMEM_SOC_TYPE STREQUAL "Ascend950")
-    add_library(ulysses_kernel OBJECT ../../../ops/hyper_ulysses_attention/op_kernel/ulysses_attention.cpp)
-    # Hybrid __vector__ entry with SIMT VFs uses the SIMD compiler mode.
-    target_compile_options(ulysses_kernel PRIVATE -xasc --npu-arch=dav-3510)
-    target_include_directories(ulysses_kernel PRIVATE $<TARGET_PROPERTY:all_gather_kernel,INCLUDE_DIRECTORIES>)
+    target_sources(shmem_kernels PRIVATE ../../../ops/hyper_ulysses_attention/op_kernel/ulysses_attention.cpp)
+    target_compile_definitions(shmem_kernels PRIVATE HP_SHMEM_ASCEND950)
+    target_compile_options(shmem_kernels PRIVATE -xasc --npu-arch=dav-3510)
+    set(shmem_kernel_link_option --npu-arch=dav-3510)
+else()
+    target_compile_options(shmem_kernels PRIVATE ${CMAKE_CCE_COMPILE_OPTIONS} --cce-aicore-arch=dav-c220-vec)
+    set(shmem_kernel_link_option --cce-fatobj-link)
 endif()
 
 # Host launcher objects, compiled in plain C++ mode with ABI=0. The interface
@@ -138,13 +132,10 @@ hp_enable_compile_hardening(all_gather_host)
 # Fat kernel library: device objects + host launcher, linked against the
 # private SHMEM SDK libraries staged by the sdk phase.
 add_library(hyper_multicore_shmem_ops SHARED
-    $<TARGET_OBJECTS:all_gather_kernel>
+    $<TARGET_OBJECTS:shmem_kernels>
     $<TARGET_OBJECTS:all_gather_host>
 )
-if(TARGET ulysses_kernel)
-    target_sources(hyper_multicore_shmem_ops PRIVATE $<TARGET_OBJECTS:ulysses_kernel>)
-endif()
-target_link_options(hyper_multicore_shmem_ops PRIVATE --cce-fatobj-link)
+target_link_options(hyper_multicore_shmem_ops PRIVATE ${shmem_kernel_link_option})
 target_link_libraries(hyper_multicore_shmem_ops PRIVATE hyper_multicore_shmem)
 hp_enable_link_hardening(hyper_multicore_shmem_ops)
 

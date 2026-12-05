@@ -63,7 +63,8 @@ def main():
     """Run on two CPU or Ascend workers launched by torchrun."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--transport", choices=("gloo", "hccl", "shmem"), default="gloo")
-    parser.add_argument("--schedule", choices=("serial", "split", "overlap", "megakernel"), default="serial")
+    parser.add_argument("--schedule", choices=("serial", "split", "overlap", "megakernel", "megakernel_pingpong",
+                                               "aiv_reference"), default="serial")
     parser.add_argument("--waves", type=int, default=2, help="equal head waves for split and overlap")
     parser.add_argument("--head-dim", type=int, default=16)
     parser.add_argument("--local-sequence-length", type=int, default=5)

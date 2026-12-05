@@ -39,6 +39,10 @@
 #include "torch_npu/csrc/aten/common/from_blob.h"
 #include "torch_npu/csrc/core/npu/NPUFunctions.h"
 #include "torch_npu/csrc/core/npu/NPUStream.h"
+#ifdef HP_SHMEM_ASCEND950
+#include <ATen/core/dispatch/Dispatcher.h>
+#include <typeinfo>
+#endif
 
 namespace py = pybind11;
 
@@ -700,6 +704,77 @@ void AllGather(const at::Tensor &output, const at::Tensor &input) {
 }
 
 #ifdef HP_SHMEM_ASCEND950
+bool HasBaseStorageFormat(const at::Tensor &input) {
+  // Plain c10 storage has no NPU format descriptor.
+  if (typeid(*input.storage().unsafeGetStorageImpl()) == typeid(c10::StorageImpl)) return true;
+  static const auto get_format = c10::Dispatcher::singleton()
+      .findSchemaOrThrow("npu::get_npu_format", "").typed<int64_t(const at::Tensor &)>();
+  const auto format = get_format.call(input);
+  return format == ACL_FORMAT_ND || format == ACL_FORMAT_NCHW || format == ACL_FORMAT_NHWC ||
+         format == ACL_FORMAT_NCDHW;
+}
+
+std::vector<at::Tensor> UlyssesExchange(const at::Tensor &mailbox, std::vector<at::Tensor> inputs,
+                                        bool gather_sequence, int32_t epoch) {
+  constexpr std::string_view op = "ulysses_exchange";
+  ValidateContiguousNpuTensor(mailbox, op);
+  ResolveSymmetricTensor(mailbox, op);
+  const bool pingpong = mailbox.dim() == 2 && mailbox.size(0) == 2 && mailbox.stride(0) % 128 == 0;
+  TORCH_CHECK(mailbox.scalar_type() == at::kByte && (mailbox.dim() == 1 || pingpong) && epoch > 0,
+              "expected a byte mailbox or two aligned mailbox banks and a positive epoch");
+  TORCH_CHECK(inputs.size() == 1 || inputs.size() == 3, "expected one tensor or Q/K/V");
+  TORCH_CHECK(UnwrapRuntime(Runtime::Instance().RootSize(), op) == 2, "Ulysses requires two Root PEs");
+  const auto &first = inputs.front();
+  TORCH_CHECK(first.dim() == 4 && first.numel() > 0 && first.numel() <= std::numeric_limits<int32_t>::max() / 2,
+              "Ulysses expects nonempty BHSD addressable by the tile grid");
+  const auto shape = first.sizes().vec();
+  const auto b = shape[0], h = shape[1], s = shape[2], d = shape[3];
+  TORCH_CHECK((d == 16 || d == 32 || d == 64 || d == 128) && (gather_sequence ? h % 2 == 0 : s % 2 == 0),
+              "unsupported Ulysses head layout");
+  TORCH_CHECK(mailbox.size(-1) >= ShmemKernel::kExchangeHeaderBytes + static_cast<int64_t>(inputs.size()) * first.numel(),
+              "Ulysses symmetric mailbox bank too small");
+  ShmemKernel::UlyssesExchangeArgs args{};
+  args.ports = inputs.size();
+  args.batch = b;
+  args.half_heads = gather_sequence ? h / 2 : h;
+  args.local_length = gather_sequence ? s : s / 2;
+  args.width = d;
+  args.rank = UnwrapRuntime(Runtime::Instance().RootRank(), op);
+  args.epoch = epoch;
+  args.gather_sequence = gather_sequence;
+  // Both the external output and the owner's dO in the HCCL path are
+  // physically BSHD. Preserve the gradient layout seen by SDPA backward.
+  args.output_sequence_major = inputs.size() == 1;
+  const int64_t out_h = gather_sequence ? h / 2 : 2 * h, out_s = gather_sequence ? 2 * s : s / 2;
+  std::vector<at::Tensor> outputs;
+  for (size_t p = 0; p < inputs.size(); ++p) {
+    auto &input = inputs[p];
+    TORCH_CHECK(input.device() == mailbox.device() && input.scalar_type() == at::kBFloat16 &&
+                input.sizes() == at::IntArrayRef(shape), "Ulysses expects equal-shaped BF16 tensors on the mailbox device");
+    TORCH_CHECK(HasBaseStorageFormat(input), "Ulysses exchange requires base-format tensors");
+    if (!input.is_contiguous()) {
+      if (input.transpose(1, 2).is_contiguous()) args.input_sequence_major[p] = 1;
+      else input = input.contiguous();
+    }
+    if (reinterpret_cast<uintptr_t>(input.data_ptr()) % 32 != 0) input = input.clone(at::MemoryFormat::Contiguous);
+    if (input.is_contiguous()) args.input_sequence_major[p] = 0;
+    at::assert_no_overlap(input, mailbox);
+    auto output = args.output_sequence_major
+        ? at::empty({b, out_s, out_h, d}, input.options()).transpose(1, 2)
+        : at::empty({b, out_h, out_s, d}, input.options());
+    args.input[p] = reinterpret_cast<uintptr_t>(input.data_ptr());
+    args.output[p] = reinterpret_cast<uintptr_t>(output.data_ptr());
+    outputs.push_back(std::move(output));
+  }
+  const auto stream = PrepareTensorStream(mailbox.device(), op);
+  auto *bank = mailbox.data_ptr<uint8_t>();
+  if (pingpong) bank += ((epoch - 1) % 2) * mailbox.stride(0);
+  const auto error = ShmemKernel::launch_ulysses_exchange(reinterpret_cast<aclrtStream>(stream.native_handle),
+                                                          bank, args, pingpong);
+  TORCH_CHECK(error == ACL_SUCCESS, "Ulysses exchange launch failed, ACL error ", error);
+  return outputs;
+}
+
 void UlyssesAttention(const at::Tensor &slots, const at::Tensor &qkv, const at::Tensor &work,
                       const at::Tensor &aux, const std::optional<at::Tensor> &delta, float scale) {
   constexpr std::string_view operation = "ulysses_attention";
@@ -837,6 +912,8 @@ PYBIND11_MODULE(hyper_multicore_shmem_torch, module) {
   module.def("_all_gather", &bindings::AllGather, py::arg("output"), py::arg("input"));
 #ifdef HP_SHMEM_ASCEND950
   module.def("_ulysses_attention", &bindings::UlyssesAttention);
+  module.def("_ulysses_exchange", &bindings::UlyssesExchange);
+  module.attr("_ulysses_exchange_header_bytes") = ShmemKernel::kExchangeHeaderBytes;
 #endif
   module.def("_log_debug", &bindings::log_debug, py::arg("message"));
   module.def("_debug_state", &bindings::DebugState);

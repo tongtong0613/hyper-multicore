@@ -37,7 +37,7 @@ class UlyssesAttention(torch.nn.Module):
 
     def __init__(self, attention_fn: Callable | None = None, *, schedule: str = "serial", waves: int = 2) -> None:
         super().__init__()
-        if schedule not in ("serial", "split", "overlap", "megakernel"):
+        if schedule not in ("serial", "split", "overlap", "megakernel", "megakernel_pingpong", "aiv_reference"):
             raise ValueError(f"unknown Ulysses schedule: {schedule}")
         if schedule in ("split", "overlap") and waves < 2:
             raise ValueError("split and overlap require at least two head waves")
@@ -91,7 +91,10 @@ class UlyssesAttention(torch.nn.Module):
         if self.schedule != "serial":
             if heads != kv_heads or attention_mask is not None or dropout_p or not is_causal:
                 raise ValueError("scheduled Ulysses currently supports causal MHA with dropout=0 and no explicit mask")
-            if self.schedule == "megakernel":
+            if self.schedule in ("megakernel", "megakernel_pingpong"):
+                from .exchange import exchange_attention
+                return exchange_attention(query, key, value, workspace, self.attention_fn, scale)
+            if self.schedule == "aiv_reference":
                 from .native import fused_attention
                 return fused_attention(query, key, value, workspace, scale)
             if peers < 2 or heads % (peers * self.waves):

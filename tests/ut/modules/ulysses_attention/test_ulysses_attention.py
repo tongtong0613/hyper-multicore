@@ -14,7 +14,9 @@
 # ============================================================================
 """Layout and gradient checks for regular Ulysses self-attention."""
 
+from contextlib import nullcontext
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -25,6 +27,57 @@ from torch.nn import functional
 
 from hyper_multicore import UlyssesAttention
 from hyper_multicore.modules.ulysses_attention import workspace
+from hyper_multicore.modules.ulysses_attention.exchange import _LayoutExchange, exchange_attention
+
+
+@pytest.mark.parametrize("record_backward", [False, True])
+def test_inverse_exchange_records_only_for_higher_order_gradients(record_backward):
+    def redistribute(ports, gather_sequence):
+        # Replicate the native binding's untracked outputs.
+        return [tensor.detach().roll(1 if gather_sequence else -1) for tensor in ports]
+
+    workspace_stub = SimpleNamespace(redistribute=redistribute)
+    x = torch.arange(5.0, requires_grad=True)
+    weight = torch.arange(1.0, 6.0, requires_grad=True)
+    out, = _LayoutExchange.apply(workspace_stub, True, x)
+    with patch.object(_LayoutExchange, "apply", wraps=_LayoutExchange.apply) as wrapped_inverse:
+        grad, = torch.autograd.grad(out, x, weight, create_graph=record_backward)
+        assert wrapped_inverse.call_count == int(record_backward)
+    torch.testing.assert_close(grad, weight.detach().roll(-1))
+    if record_backward:
+        probe = torch.arange(5.0).square()
+        second, = torch.autograd.grad(grad, weight, probe)
+        torch.testing.assert_close(second, probe.roll(1))
+
+
+@pytest.mark.parametrize("schedule,banks", [("megakernel", 1), ("megakernel_pingpong", 2)])
+def test_mailbox_headers_and_capacity(schedule, banks, monkeypatch):
+    # Use a non-aligned capacity so the second bank's alignment and independent
+    # header initialization are exercised, including for a partially used last tile.
+    group, stream = object(), object()
+    capacity, header = 1040, 4096
+    native = SimpleNamespace(_ulysses_exchange=lambda *args: None, _ulysses_exchange_header_bytes=header)
+    monkeypatch.setattr(workspace, "_load_native", lambda: native)
+    monkeypatch.setattr(workspace, "exchange", lambda spec, **kwargs: [spec, spec])
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_rank", lambda group: 0)
+    monkeypatch.setattr(dist, "get_world_size", lambda group: 2)
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda device: stream,
+                                                     stream=lambda active: nullcontext()), raising=False)
+    monkeypatch.setattr(workspace.shmem, "acquire", lambda group: None)
+    monkeypatch.setattr(workspace.shmem, "release", lambda: None)
+    monkeypatch.setattr(workspace.shmem, "host_barrier", lambda: None)
+    monkeypatch.setattr(workspace.shmem, "free", lambda slots: None)
+    monkeypatch.setattr(workspace.shmem, "empty", lambda shape, dtype, alignment: torch.full(shape, 0xA5, dtype=dtype))
+    with workspace.symmetric_slots(group, capacity, torch.bfloat16, schedule=schedule) as box:
+        slots = box.slots
+        assert slots.size(-1) >= header + 3 * capacity
+        if banks == 2:
+            assert slots.ndim == 2 and slots.size(0) == 2 and slots.stride(0) % 128 == 0
+        else:
+            assert slots.ndim == 1
+        assert not slots[..., :header].any()
+        assert (slots[..., header:] == 0xA5).all()
 
 
 def test_custom_attention_and_global_mask():
@@ -92,6 +145,43 @@ def _compare_full_sequence(layer, rank, kv_heads):
         torch.testing.assert_close(tensor.grad, reference.grad[:, :, shard])
 
 
+def _check_bundled_exchange(rank):
+    # Exercise the real autograd wiring with two processes. Gloo transports
+    # the packed ports here; the target-shape acceptance runs the AIV kernel.
+    class Mailbox:
+        capacity = 2 * 8 * 17 * 16
+        slots = torch.empty(0)
+        calls = []
+
+        def redistribute(self, ports, gather_sequence):
+            self.calls.append((gather_sequence, len(ports)))
+            scatter, gather = (1, 2) if gather_sequence else (2, 1)
+            send = torch.stack([torch.stack(t.chunk(2, dim=scatter)) for t in ports], dim=1)
+            rec = torch.empty_like(send)
+            dist.all_to_all_single(rec, send)
+            result = [torch.cat(rec[:, p].unbind(), dim=gather) for p in range(len(ports))]
+            if len(ports) == 1:
+                result = [result[0].transpose(1, 2).contiguous().transpose(1, 2)]
+            return result
+
+    box = Mailbox()
+    rng = torch.Generator().manual_seed(937 + rank)
+    inputs = [torch.randn(2, 8, 17, 16, generator=rng).bfloat16().requires_grad_() for _ in range(3)]
+    baseline = UlyssesAttention()
+    pending = []
+    for tensors in (inputs, list(reversed(inputs))):
+        got = exchange_attention(*tensors, box, functional.scaled_dot_product_attention, 0.375)
+        want = baseline(*tensors, group=dist.group.WORLD, scale=0.375)
+        weights = torch.randn(got.shape, generator=rng).bfloat16()
+        torch.testing.assert_close(got, want, atol=0, rtol=0)
+        assert got.is_contiguous()
+        pending.append((got, want, weights))
+    for got, want, weights in reversed(pending):
+        for actual, expected in zip(torch.autograd.grad(got, inputs, weights), torch.autograd.grad(want, inputs, weights)):
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    assert box.calls == [(True, 3), (False, 1)] * 2 + [(True, 1), (False, 3)] * 2
+
+
 def _gloo_worker(rank, rendezvous, shared_slots):
     dist.init_process_group("gloo", init_method=rendezvous, world_size=2, rank=rank, timeout=timedelta(seconds=45))
     try:
@@ -99,6 +189,7 @@ def _gloo_worker(rank, rendezvous, shared_slots):
             _compare_full_sequence(UlyssesAttention(), rank, kv_heads)
         _compare_full_sequence(UlyssesAttention(schedule="split"), rank, 4)
         _compare_two_forwards(rank)
+        _check_bundled_exchange(rank)
 
         # Each process sees the same backing store. Translate the symmetric
         # address into the source PE's storage with the identical slot offset.
