@@ -16,6 +16,7 @@ kernel 执行中。框架在设备侧管理任务依赖，减少独立 kernel �
 - **[MegaMoE](docs/mega_moe.md)**：专家并行的分发、专家计算和结果汇合，支持前向与反向。
 - **[MegaGate](docs/mega_gate.md)**：文本与视觉 token 的专家路由。
 - **[MegaMHC](docs/mega_mhc.md)**：四路残差流的混合与归一化。
+- [Ulysses 注意力](docs/ulysses_attention.md)支持通过 PyTorch AllToAll 或 HyperMulticore SHMEM 交换序列与注意力头分片。
 - **[诊断工具](docs/diagnostics.md)**：内部任务时间线与张量快照。
 
 ## 快速开始

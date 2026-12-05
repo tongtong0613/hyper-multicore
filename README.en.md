@@ -20,6 +20,7 @@ Most detailed guides linked below are currently written in Chinese.
 - **[MegaMoE](docs/mega_moe.md)**: expert-parallel dispatch, expert computation and result combination, with forward and backward support.
 - **[MegaGate](docs/mega_gate.md)**: expert routing for text and vision tokens.
 - **[MegaMHC](docs/mega_mhc.md)**: mixing and normalization of four residual streams.
+- [Ulysses attention](docs/ulysses_attention.md) exchanges sequence and head shards using PyTorch AllToAll or HyperMulticore SHMEM.
 - **[Diagnostics](docs/diagnostics.md)**: internal task timelines and tensor snapshots.
 
 ## Quick start
