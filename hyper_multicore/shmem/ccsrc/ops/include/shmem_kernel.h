@@ -31,4 +31,8 @@ namespace ShmemKernel {
 aclError aclshmem_all_gather(aclrtStream stream, void *output, void *input, uint64_t local_bytes, int32_t root_rank,
                              int32_t root_size);
 
+// Ascend 950, two Root PEs. One call submits one forward or backward grid.
+aclError launch_ulysses(aclrtStream stream, void *slots, void *qkv, void *work, void *aux, void *delta,
+                        int heads_per_rank, int owned, int length, int width, int rank, float scale, bool backward);
+
 }  // namespace ShmemKernel

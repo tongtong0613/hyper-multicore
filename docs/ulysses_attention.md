@@ -34,7 +34,7 @@ SHMEM 以 Ulysses 组作为 Root。若同时开启 MegaMoE，已有 Root 的成�
 3. 输出沿序列维切分，交换一次后按头维拼回。在上例中，每卡最终得到 `[B,1024,8,Dv]`。
 4. AllToAll 是数据的重新排列，反向交换时调换切分轴和拼接轴。因此先传回 dO，再在各自的头分片上计算 attention 梯度，最后将 dQ、dK、dV 送回各自的序列分片。GQA 的重复头通过自动微分将梯度累加到原始 KV 头。
 
-SHMEM 后端对每个目标 rank 保留一个发送槽。各卡先发布本地数据并同步，再从各源卡对应的槽执行 GET。本轮读取完成后再次同步，下一次交换才能覆盖这些槽。两端都使用普通 Torch 张量接收结果，attention 的反向保存值不引用重复使用的对称内存。同步点让这版适合作为 SHMEM 正确性基线。两个后端均按“三次输入交换 → attention → 一次输出交换”顺序执行，当前没有设备端 attention 任务图或分头流水调度。
+默认 `serial` 路径的 SHMEM 后端对每个目标 rank 保留一个发送槽。各卡先发布本地数据并同步，再从各源卡对应的槽执行 GET。本轮读取完成后再次同步，下一次交换才能覆盖这些槽。两端都使用普通 Torch 张量接收结果，attention 的反向保存值不引用重复使用的对称内存。
 
 ## 适用范围
 
@@ -67,3 +67,30 @@ torchrun --standalone --nproc-per-node=2 -m examples.benchmark_ulysses --transpo
 ```
 
 每组预热 5 轮、测量 20 轮。每轮从调用 attention 到反向完成计时，包含张量重排、交换、注意力计算和训练梯度。工作区分配、轮间对齐和统计位于计时区外。先取同一轮最慢 rank 的时间，再计算 P50 和 P90。两组均按顺序执行通信和注意力，可作为后续分头流水的性能对照。
+
+## 对比分头执行、双流掩盖和设备融合
+
+同一个组件、正确性示例和 benchmark 均接受 `schedule`。示例通过 `--schedule` 选择。新增模式面向等长分片、因果 MHA、dropout 为 0 的训练。
+
+| schedule | 前向与反向 | 对比目的 |
+| --- | --- | --- |
+| `serial` | 整组头交换和 SDPA | 普通 HCCL 或 SHMEM 基线 |
+| `split` | 每个目的 rank 的头再分成相同数量的块，各块在同一条流上交换并调用 SDPA | 对照同一传输的 `serial`，测分块的净成本 |
+| `overlap` | 与 `split` 相同的分块、交换和 SDPA。在独立 NPU 通信流上交换下一块，在调用流上执行已就绪块的前向或梯度 | 对照相同 `--waves` 的 `split`，测双流调度的净收益。实际重叠区间看 NPU 时间线 |
+| `megakernel` | 每个方向在每个 rank 上启动一次融合内核，设备端完成头交换、注意力或梯度、结果回传 | 与 HCCL 整头基线比较完整算子耗时，包含外层发布、同步、复制 |
+
+`split` 和 `overlap` 默认两块，H 须能被 `组大小 × waves` 整除。两种调度均先提交各波的输入交换与计算，再依次回传结果。反向按固定的块顺序交换 dO 并计算局部梯度，再回传 dQ/dK/dV。输入就绪、计算完成和缓冲区复用分别按流依赖及 SHMEM 同步规则处理。以 H=16、两卡、两块为例，第一块包含头 0–3、8–11，第二块包含头 4–7、12–15。每个头均覆盖全长序列。[分块调度和自动微分](../hyper_multicore/modules/ulysses_attention/waves.py)
+
+`megakernel` 是双卡 ascend950 的实验实现，要求两卡 MTE 可达、BF16、Q/K/V 相同形状，D 取 16、32、64 或 128。每个 AIV block 负责完整的头，通过 HyperMulticore SHMEM 拉取两卡的对应序列片段。前向用 SIMT 和 FP32 在线 softmax 保存归一化输出与 log-sum-exp。反向按查询行算 dQ、按键行算 dK/dV，均用 FP32 累加。最后写回各序列 rank 的结果。外层 Torch 把输入写入对称槽，入口和出口各有一次 host barrier；计时包括这些工作。该版本采用固定的按头分工和向量核数学，`--waves` 只作用于双流和分块对照。其耗时也会反映它与 SDPA 计算内核的差异。[设备端入口](../hyper_multicore/ops/hyper_ulysses_attention/op_kernel/ulysses_attention.cpp) · [前反向数学](../hyper_multicore/ops/hyper_ulysses_attention/op_kernel/attention_vf.h)
+
+同步本次源码后，在已激活 CANN 和 PyTorch 的 Linux 环境执行。分块和双流使用原有 SHMEM 制品；设备融合需要重编本次修改的内核和 Torch 绑定。脚本会用小形状、头维 128 校验每组输出与三项梯度，再用与双卡基线相同的默认形状计时。
+
+原生入口采用 Ascend C 的 SIMD/SIMT 混合编程方式，Host 启动 vector kernel，核内通过 `asc_vf_call` 执行注意力。编译配置与入口形式可对照 [CANN 官方混合编程示例](https://gitcode.com/cann/asc-devkit/blob/9519c4eb16b8d22bfe71d90ff2210381a359e795/examples/05_simd_simt_hybrid/README_en.md)。
+
+```bash
+bash hyper_multicore/build.sh --soc-list ascend950 --jobs 16 &&
+source ./build/native/payload/hyper_multicore/lib/set_env.bash &&
+ASCEND_RT_VISIBLE_DEVICES=0,1 bash examples/compare_ulysses.sh
+```
+
+单独运行某组时，例如 `torchrun --standalone --nproc-per-node=2 -m examples.benchmark_ulysses --transport shmem --schedule overlap --waves 2`。比较脚本可接受相同的 benchmark 形状和迭代参数，例如 `bash examples/compare_ulysses.sh --sequence-length 512 --warmup 2 --iterations 5`。

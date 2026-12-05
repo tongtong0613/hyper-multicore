@@ -46,6 +46,33 @@ def test_invalid_head_count():
         UlyssesAttention()(query, query[:, :2], query[:, :2])
 
 
+def test_megakernel_requires_two_rank_shmem():
+    query = torch.randn(1, 4, 3, 16)
+    with pytest.raises(ValueError, match="two-rank"):
+        UlyssesAttention(schedule="megakernel")(query, query, query)
+
+
+def _compare_two_forwards(rank):
+    # Keep two outstanding forwards and use a partial gradient. This catches
+    # accidental reuse of the last wave's saved tensors by an older context.
+    layer = UlyssesAttention(schedule="split", waves=2)
+    rng = torch.Generator().manual_seed(76)
+    shard = slice(rank * 3, rank * 3 + 3)
+    outputs, references, leaves = [], [], []
+    for _ in range(2):
+        q, k, v = [torch.randn(1, 8, 6, 8, generator=rng) for _ in range(3)]
+        q.requires_grad_()
+        local_q = q.detach()[:, :, shard].requires_grad_()
+        outputs.append(layer(local_q, k[:, :, shard], v[:, :, shard], group=dist.group.WORLD))
+        references.append(functional.scaled_dot_product_attention(q, k, v, is_causal=True).transpose(1, 2))
+        leaves.append((local_q, q))
+    for output, ref, (local_q, q) in zip(outputs, references, leaves):
+        torch.testing.assert_close(output, ref[:, shard])
+        output.square().sum().backward()
+        ref.square().sum().backward()
+        torch.testing.assert_close(local_q.grad, q.grad[:, :, shard])
+
+
 def _compare_full_sequence(layer, rank, kv_heads):
     generator = torch.Generator().manual_seed(42)
     full = [torch.randn(2, heads, 10, width, generator=generator).requires_grad_()
@@ -70,6 +97,8 @@ def _gloo_worker(rank, rendezvous, shared_slots):
     try:
         for kv_heads in (4, 2, 1):
             _compare_full_sequence(UlyssesAttention(), rank, kv_heads)
+        _compare_full_sequence(UlyssesAttention(schedule="split"), rank, 4)
+        _compare_two_forwards(rank)
 
         # Each process sees the same backing store. Translate the symmetric
         # address into the source PE's storage with the identical slot offset.
@@ -84,6 +113,9 @@ def _gloo_worker(rank, rendezvous, shared_slots):
             with UlyssesAttention.with_shmem(dist.group.WORLD, max_local_elements=320, dtype=torch.float) as layer:
                 for kv_heads in (4, 2, 1):
                     _compare_full_sequence(layer, rank, kv_heads)
+            with UlyssesAttention.with_shmem(dist.group.WORLD, max_local_elements=320, dtype=torch.float,
+                                             schedule="split") as layer:
+                _compare_full_sequence(layer, rank, 4)
     finally:
         dist.destroy_process_group()
 

@@ -40,8 +40,9 @@ def benchmark(args, device):
     shape = (args.batch_size, args.heads, local_len, args.head_dim)
     inputs = [torch.randn(shape, generator=rng).to(device, dtype).requires_grad_() for _ in range(3)]
     grad_out = torch.randn(args.batch_size, local_len, args.heads, args.head_dim, generator=rng).to(device, dtype)
-    context = (UlyssesAttention.with_shmem(dist.group.WORLD, max_local_elements=inputs[0].numel(), dtype=dtype)
-               if args.transport == "shmem" else nullcontext(UlyssesAttention()))
+    options = {"schedule": args.schedule, "waves": args.waves}
+    context = (UlyssesAttention.with_shmem(dist.group.WORLD, max_local_elements=inputs[0].numel(), dtype=dtype, **options)
+               if args.transport == "shmem" else nullcontext(UlyssesAttention(**options)))
     samples = []
     with context as attention:
         for step in range(args.warmup + args.iterations):
@@ -66,6 +67,7 @@ def benchmark(args, device):
         ordered = sorted(times.tolist())
         print(json.dumps({
             "transport": args.transport, "ranks": peers, "dtype": str(dtype),
+            "schedule": args.schedule, "head_waves": args.waves if args.schedule in ("split", "overlap") else None,
             "local_qkv_bhsd": shape, "global_sequence_length": args.sequence_length,
             "warmup": args.warmup, "iterations": args.iterations,
             "rank_max_fwd_bwd_p50_ms": round(median(ordered), 3),
@@ -77,6 +79,8 @@ def main():
     """Run identical workloads in separate Gloo, HCCL or SHMEM jobs."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--transport", choices=("gloo", "hccl", "shmem"), required=True)
+    parser.add_argument("--schedule", choices=("serial", "split", "overlap", "megakernel"), default="serial")
+    parser.add_argument("--waves", type=int, default=2, help="equal head waves for split and overlap")
     parser.add_argument("--sequence-length", type=int, default=4096, help="global sequence length")
     parser.add_argument("--heads", type=int, default=16)
     parser.add_argument("--head-dim", type=int, default=128)

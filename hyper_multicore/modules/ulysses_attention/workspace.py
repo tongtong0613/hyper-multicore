@@ -51,11 +51,12 @@ class _SymmetricSlots:
 
 
 @contextmanager
-def symmetric_slots(group, max_local_elements, dtype):
+def symmetric_slots(group, max_local_elements, dtype, *, schedule="serial", waves=2):
     """Allocate once across the Ulysses group, including backward and recomputation."""
     if group is None or not dist.is_initialized() or dist.get_rank(group) < 0:
         raise ValueError("Ulysses SHMEM needs an initialized group containing this process")
-    specs = exchange((max_local_elements, dtype), group=group, failure_prefix="Ulysses workspace agreement")
+    specs = exchange((max_local_elements, dtype, schedule, waves), group=group,
+                     failure_prefix="Ulysses workspace agreement")
     if max_local_elements <= 0 or any(spec != specs[0] for spec in specs):
         raise ValueError("all Ulysses ranks must request the same positive workspace capacity and dtype")
     peers = dist.get_world_size(group)
@@ -64,7 +65,8 @@ def symmetric_slots(group, max_local_elements, dtype):
     stride = ((per_peer + alignment_elements - 1) // alignment_elements) * alignment_elements
     shmem.acquire(group)
     try:
-        slots = shmem.empty((peers, stride), dtype=dtype, alignment=64)
+        shape = (4, max_local_elements) if schedule == "megakernel" else (peers, stride)
+        slots = shmem.empty(shape, dtype=dtype, alignment=64)
         workspace = _SymmetricSlots(group, slots)
         try:
             yield workspace

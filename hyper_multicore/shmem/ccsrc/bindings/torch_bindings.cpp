@@ -9,6 +9,7 @@
  */
 
 #include <ATen/ATen.h>
+#include <ATen/MemoryOverlap.h>
 #include <c10/core/Device.h>
 #include <c10/core/StorageImpl.h>
 #include <c10/util/Optional.h>
@@ -698,6 +699,43 @@ void AllGather(const at::Tensor &output, const at::Tensor &input) {
   }
 }
 
+#ifdef HP_SHMEM_ASCEND950
+void UlyssesAttention(const at::Tensor &slots, const at::Tensor &qkv, const at::Tensor &work,
+                      const at::Tensor &aux, const std::optional<at::Tensor> &delta, float scale) {
+  constexpr std::string_view operation = "ulysses_attention";
+  const int rank = UnwrapRuntime(Runtime::Instance().RootRank(), operation);
+  TORCH_CHECK(UnwrapRuntime(Runtime::Instance().RootSize(), operation) == 2, "Ulysses requires a two-PE Root");
+  std::vector<at::Tensor> buffers{slots, qkv, work, aux};
+  if (delta) buffers.push_back(*delta);
+  for (size_t i = 0; i < buffers.size(); ++i) {
+    ValidateContiguousNpuTensor(buffers[i], "Ulysses buffer");
+    TORCH_CHECK(buffers[i].device() == slots.device() && buffers[i].numel() > 0, "invalid Ulysses device or size");
+    for (size_t j = 0; j < i; ++j) at::assert_no_overlap(buffers[i], buffers[j]);
+  }
+  TORCH_CHECK(slots.dim() == 5 && slots.size(0) == 4 && slots.scalar_type() == at::kBFloat16,
+              "expected BF16 staging [4,B,H,S_local,D]");
+  const auto b = slots.size(1), h = slots.size(2), local = slots.size(3), d = slots.size(4);
+  TORCH_CHECK(h % 2 == 0 && (d == 16 || d == 32 || d == 64 || d == 128), "unsupported Ulysses head layout");
+  TORCH_CHECK(local <= std::numeric_limits<int>::max() / (2 * (d + 1)) &&
+              b * (h / 2) <= std::numeric_limits<int>::max() - 32, "Ulysses dimensions exceed device indexing");
+  const auto s = 2 * local;
+  TORCH_CHECK(qkv.scalar_type() == at::kBFloat16 && qkv.sizes() == at::IntArrayRef({3, b, h / 2, s, d}),
+              "invalid Ulysses QKV storage");
+  TORCH_CHECK(work.scalar_type() == at::kBFloat16 && work.sizes() == at::IntArrayRef({delta ? 4 : 1, b, h / 2, s, d}),
+              "invalid Ulysses temporary storage");
+  TORCH_CHECK(aux.scalar_type() == at::kFloat && aux.sizes() == at::IntArrayRef({b, h / 2, s, d + 1}),
+              "invalid Ulysses softmax statistics");
+  TORCH_CHECK(!delta || (delta->scalar_type() == at::kFloat && delta->sizes() == at::IntArrayRef({b, h / 2, s})),
+              "invalid Ulysses backward statistics");
+  ResolveSymmetricTensor(slots, operation);
+  const auto stream = PrepareTensorStream(slots.device(), operation);
+  const auto error = ShmemKernel::launch_ulysses(reinterpret_cast<aclrtStream>(stream.native_handle), slots.data_ptr(),
+      qkv.data_ptr(), work.data_ptr(), aux.data_ptr(), delta ? delta->data_ptr() : nullptr,
+      h / 2, b * (h / 2), s, d, rank, scale, delta.has_value());
+  TORCH_CHECK(error == ACL_SUCCESS, "Ulysses kernel launch failed, ACL error ", error);
+}
+#endif
+
 void ValidateShutdown() {
   RequireOk(Runtime::Instance().ValidateShutdown(), DfxOperation::Shutdown, DfxPhase::Validation);
 }
@@ -797,6 +835,9 @@ PYBIND11_MODULE(hyper_multicore_shmem_torch, module) {
   module.def("_wait_signal", &bindings::WaitSignal, py::arg("signal"), py::arg("value"), py::kw_only(),
              py::arg("comparison") = "eq");
   module.def("_all_gather", &bindings::AllGather, py::arg("output"), py::arg("input"));
+#ifdef HP_SHMEM_ASCEND950
+  module.def("_ulysses_attention", &bindings::UlyssesAttention);
+#endif
   module.def("_log_debug", &bindings::log_debug, py::arg("message"));
   module.def("_debug_state", &bindings::DebugState);
   module.def("_validate_shutdown", &bindings::ValidateShutdown);

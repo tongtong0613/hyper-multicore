@@ -25,10 +25,10 @@ from torch.nn import functional
 from hyper_multicore import UlyssesAttention
 
 
-def check_attention(transport, device, *, kv_heads=4):
+def check_attention(transport, device, *, kv_heads=4, schedule="serial", waves=2, width=16, local_length=5):
     """Compare each local shard, using the loss over every query row as the gradient oracle."""
     peers, rank = dist.get_world_size(), dist.get_rank()
-    batch, heads, local_length, width = 2, 4, 5, 16
+    batch, heads = 2, 4
     length = peers * local_length
     dtype = torch.float32 if device.type == "cpu" else torch.bfloat16
     rng = torch.Generator().manual_seed(1234)
@@ -41,8 +41,9 @@ def check_attention(transport, device, *, kv_heads=4):
     inputs = [x.detach()[:, :, tokens].to(device=device, dtype=dtype).requires_grad_()
               for x in (query, key, value)]
 
-    context = (UlyssesAttention.with_shmem(dist.group.WORLD, max_local_elements=inputs[0].numel(), dtype=dtype)
-               if transport == "shmem" else nullcontext(UlyssesAttention()))
+    options = {"schedule": schedule, "waves": waves}
+    context = (UlyssesAttention.with_shmem(dist.group.WORLD, max_local_elements=inputs[0].numel(), dtype=dtype, **options)
+               if transport == "shmem" else nullcontext(UlyssesAttention(**options)))
     with context as attention:
         out = attention(*inputs, group=dist.group.WORLD)
         out.backward(weights[:, tokens].to(device=device, dtype=dtype))
@@ -62,6 +63,10 @@ def main():
     """Run on two CPU or Ascend workers launched by torchrun."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--transport", choices=("gloo", "hccl", "shmem"), default="gloo")
+    parser.add_argument("--schedule", choices=("serial", "split", "overlap", "megakernel"), default="serial")
+    parser.add_argument("--waves", type=int, default=2, help="equal head waves for split and overlap")
+    parser.add_argument("--head-dim", type=int, default=16)
+    parser.add_argument("--local-sequence-length", type=int, default=5)
     args = parser.parse_args()
     device = torch.device("cpu")
     if args.transport != "gloo":
@@ -70,10 +75,12 @@ def main():
         torch.npu.set_device(device)
     dist.init_process_group("gloo" if args.transport == "gloo" else "hccl")
     try:
-        check_attention(args.transport, device)
+        check_attention(args.transport, device, schedule=args.schedule, waves=args.waves, width=args.head_dim,
+                        local_length=args.local_sequence_length)
         dist.barrier()
         if dist.get_rank() == 0:
-            print(f"Ulysses output and dQ/dK/dV matched on {dist.get_world_size()} ranks ({args.transport}).")
+            print(f"Ulysses output and dQ/dK/dV matched on {dist.get_world_size()} ranks "
+                  f"({args.transport}, {args.schedule}).")
     finally:
         dist.destroy_process_group()
 

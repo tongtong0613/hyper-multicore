@@ -24,6 +24,7 @@ import torch.distributed as dist
 from torch.nn import functional
 
 from .function import exchange_layout
+from .waves import HeadWaves
 from .workspace import symmetric_slots
 
 
@@ -34,23 +35,33 @@ class UlyssesAttention(torch.nn.Module):
     returns BHSD. Input shards must have equal lengths across ranks.
     """
 
-    def __init__(self, attention_fn: Callable | None = None) -> None:
+    def __init__(self, attention_fn: Callable | None = None, *, schedule: str = "serial", waves: int = 2) -> None:
         super().__init__()
+        if schedule not in ("serial", "split", "overlap", "megakernel"):
+            raise ValueError(f"unknown Ulysses schedule: {schedule}")
+        if schedule in ("split", "overlap") and waves < 2:
+            raise ValueError("split and overlap require at least two head waves")
+        if schedule != "serial" and attention_fn is not None:
+            raise ValueError("custom attention callables require the serial schedule")
+        self.schedule = schedule
+        self.waves = waves
+        self._comm_stream = None
         self.attention_fn = functional.scaled_dot_product_attention if attention_fn is None else attention_fn
         self._workspace = None
 
     @classmethod
     @contextmanager
     def with_shmem(cls, group: dist.ProcessGroup, *, max_local_elements: int, dtype: torch.dtype,
-                   attention_fn: Callable | None = None) -> Iterator[UlyssesAttention]:
+                   attention_fn: Callable | None = None, schedule: str = "serial",
+                   waves: int = 2) -> Iterator[UlyssesAttention]:
         """Bind the module to one SHMEM Root until all ranks finish backward.
 
         Capacity counts elements in the largest local exchanged tensor, including
         expanded GQA KV and the attention output. Every rank enters and exits
         this context in the same order on its selected NPU.
         """
-        layer = cls(attention_fn)
-        with symmetric_slots(group, max_local_elements, dtype) as workspace:
+        layer = cls(attention_fn, schedule=schedule, waves=waves)
+        with symmetric_slots(group, max_local_elements, dtype, schedule=schedule, waves=waves) as workspace:
             layer._workspace = workspace
             yield layer
 
@@ -77,6 +88,20 @@ class UlyssesAttention(torch.nn.Module):
             raise ValueError("the query head count must be divisible by both group size and KV head count")
         if any(t.device != query.device or t.dtype != query.dtype for t in (key, value)):
             raise ValueError("Ulysses Q/K/V must have the same device and dtype")
+        if self.schedule != "serial":
+            if heads != kv_heads or attention_mask is not None or dropout_p or not is_causal:
+                raise ValueError("scheduled Ulysses currently supports causal MHA with dropout=0 and no explicit mask")
+            if self.schedule == "megakernel":
+                from .native import fused_attention
+                return fused_attention(query, key, value, workspace, scale)
+            if peers < 2 or heads % (peers * self.waves):
+                raise ValueError("head count must be divisible by group size times head waves, with at least two ranks")
+            if self.schedule == "overlap" and query.device.type != "npu":
+                raise ValueError("overlap requires NPU communication and compute streams")
+            if self.schedule == "overlap" and (self._comm_stream is None or self._comm_stream.device != query.device):
+                self._comm_stream = torch.npu.Stream(device=query.device)
+            return HeadWaves.apply(query, key, value, group, workspace, self.waves,
+                                   self._comm_stream, self.attention_fn, scale)
         if attention_mask is not None:
             if is_causal:
                 raise ValueError("use is_causal=False with an explicit global attention_mask")

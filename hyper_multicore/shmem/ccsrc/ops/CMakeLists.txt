@@ -111,6 +111,15 @@ target_include_directories(all_gather_kernel PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/..
 )
 
+# The BF16 Ulysses training prototype uses 950 SIMT VFs and the same private
+# SHMEM data plane. Keep the 910 build independent of SIMT headers and flags.
+if(HP_SHMEM_SOC_TYPE STREQUAL "Ascend950")
+    add_library(ulysses_kernel OBJECT ../../../ops/hyper_ulysses_attention/op_kernel/ulysses_attention.cpp)
+    # Hybrid __vector__ entry with SIMT VFs uses the SIMD compiler mode.
+    target_compile_options(ulysses_kernel PRIVATE -xasc --npu-arch=dav-3510)
+    target_include_directories(ulysses_kernel PRIVATE $<TARGET_PROPERTY:all_gather_kernel,INCLUDE_DIRECTORIES>)
+endif()
+
 # Host launcher objects, compiled in plain C++ mode with ABI=0. The interface
 # in ops/include/shmem_kernel.h is POD-only, so framework wrappers built with
 # either ABI can link the resulting library safely.
@@ -132,6 +141,9 @@ add_library(hyper_multicore_shmem_ops SHARED
     $<TARGET_OBJECTS:all_gather_kernel>
     $<TARGET_OBJECTS:all_gather_host>
 )
+if(TARGET ulysses_kernel)
+    target_sources(hyper_multicore_shmem_ops PRIVATE $<TARGET_OBJECTS:ulysses_kernel>)
+endif()
 target_link_options(hyper_multicore_shmem_ops PRIVATE --cce-fatobj-link)
 target_link_libraries(hyper_multicore_shmem_ops PRIVATE hyper_multicore_shmem)
 hp_enable_link_hardening(hyper_multicore_shmem_ops)
